@@ -35,47 +35,114 @@
   # Most of this flake is used by referencing the inputs above rather than
   # declaring any real outputs.  However, the outputs can be used, as below, to
   # expose things like overlays for downstream projects.
-  outputs = inputs: {
-    # You can use overlays within pinning to gather up overrides of packages.
-    # Just pass in the overlays when instantiating the nixpkgs for a project and
-    # it will have the packages available.
-    overlays.default = final: prev: {
-      # cargo leptos versions and wasm bindgen versions must upgrade
-      # together.  This override can be used in individual project shells to
-      # temporarilly decouple that project
-      cargo-leptos-2-28 = prev.rustPlatform.buildRustPackage rec {
-        pname = "cargo-leptos";
-        version = "0.2.28";
+  outputs =
+    inputs:
+    let
+      inherit (inputs.nixpkgs) lib;
+      eachSystem = lib.genAttrs (import inputs.systems);
 
-        src = prev.fetchFromGitHub {
-          owner = "leptos-rs";
-          repo = "cargo-leptos";
-          rev = "v${version}";
-          hash = "sha256-SjpfM963Zux+H5QhK8prvDLuI56fP5PqX5gcVbthRx4=";
-        };
+      lock = builtins.fromJSON (builtins.readFile ./flake.lock);
 
-        cargoHash =
-          if prev.stdenv.isDarwin then
-            "sha256-Da9ei4yAOfhSQmQgrUDZCmMeJXTfGnYhI1+L0JT/ECs="
-          else
-            "sha256-7nFDftc468mB3TbnKbEb5xEYEQzTtgFaX6uWodmLwRI=";
+      overrides = lib.concatMapStringsSep " " (
+        name:
+        let
+          l = lock.nodes.${lock.nodes.root.inputs.${name}}.locked;
+        in
+        lib.escapeShellArgs [
+          "--override-input"
+          name
+          "${l.type}:${l.owner}/${l.repo}/${l.rev}?narHash=${lib.escapeURL l.narHash}"
+        ]
+      ) (builtins.attrNames lock.nodes.root.inputs);
+    in
+    {
+      # You can use overlays within pinning to gather up overrides of packages.
+      # Just pass in the overlays when instantiating the nixpkgs for a project and
+      # it will have the packages available.
+      overlays.default = final: prev: {
+        # cargo leptos versions and wasm bindgen versions must upgrade
+        # together.  This override can be used in individual project shells to
+        # temporarilly decouple that project
+        cargo-leptos-2-28 = prev.rustPlatform.buildRustPackage rec {
+          pname = "cargo-leptos";
+          version = "0.2.28";
 
-        buildInputs = prev.lib.optionals prev.stdenv.isDarwin [
-          prev.darwin.apple_sdk.frameworks.SystemConfiguration
-          prev.darwin.apple_sdk.frameworks.Security
-          prev.darwin.apple_sdk.frameworks.CoreServices
-        ];
+          src = prev.fetchFromGitHub {
+            owner = "leptos-rs";
+            repo = "cargo-leptos";
+            rev = "v${version}";
+            hash = "sha256-SjpfM963Zux+H5QhK8prvDLuI56fP5PqX5gcVbthRx4=";
+          };
 
-        buildFeatures = [ "no_downloads" ];
-        doCheck = false;
+          cargoHash =
+            if prev.stdenv.isDarwin then
+              "sha256-Da9ei4yAOfhSQmQgrUDZCmMeJXTfGnYhI1+L0JT/ECs="
+            else
+              "sha256-7nFDftc468mB3TbnKbEb5xEYEQzTtgFaX6uWodmLwRI=";
 
-        meta = with prev.lib; {
-          description = "Build tool for the Leptos web framework";
-          mainProgram = "cargo-leptos";
-          homepage = "https://github.com/leptos-rs/cargo-leptos";
-          license = [ licenses.mit ];
+          buildInputs = prev.lib.optionals prev.stdenv.isDarwin [
+            prev.darwin.apple_sdk.frameworks.SystemConfiguration
+            prev.darwin.apple_sdk.frameworks.Security
+            prev.darwin.apple_sdk.frameworks.CoreServices
+          ];
+
+          buildFeatures = [ "no_downloads" ];
+          doCheck = false;
+
+          meta = with prev.lib; {
+            description = "Build tool for the Leptos web framework";
+            mainProgram = "cargo-leptos";
+            homepage = "https://github.com/leptos-rs/cargo-leptos";
+            license = [ licenses.mit ];
+          };
         };
       };
+
+      packages = eachSystem (system: {
+        repin = inputs.nixpkgs.legacyPackages.${system}.writeShellApplication {
+          name = "repin";
+          text = ''
+            cmd=(nix flake update ${overrides})
+            dry=
+
+            for arg in "$@"; do
+              case "$arg" in
+                -h | --help)
+                  cat <<'EOF'
+            Usage: repin [--dry-run] [-h|--help] [NIX FLAKE UPDATE ARGS...]
+
+            Update the current flake's lock with inputs overridden to the central pins.
+
+            Pinned inputs: ${lib.concatStringsSep " " (builtins.attrNames lock.nodes.root.inputs)}
+
+            Options:
+              --dry-run   Print the nix command instead of running it
+              -h, --help  Show this help
+
+            Remaining arguments pass through to nix flake update.
+            EOF
+                  exit 0
+                  ;;
+                --dry-run) dry=1 ;;
+                *) cmd+=("$arg") ;;
+              esac
+            done
+
+            if [ -n "$dry" ]; then
+              printf '%q ' "''${cmd[@]}"
+              echo
+            else
+              exec "''${cmd[@]}"
+            fi
+          '';
+        };
+      });
+
+      apps = eachSystem (system: {
+        repin = {
+          type = "app";
+          program = lib.getExe inputs.self.packages.${system}.repin;
+        };
+      });
     };
-  };
 }
